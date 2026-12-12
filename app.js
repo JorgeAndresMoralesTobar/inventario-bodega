@@ -2,7 +2,19 @@
 const SUPABASE_URL = "https://apjxqtxxyctytybkkduc.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_zHSPfLOo02j4C3SIpxN7oA_m3YdnHcx";
 
-const supabaseClient = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+// Cada consulta lleva el código de sesión del usuario (x-app-token): sin sesión iniciada la base de datos no responde.
+const supabaseClient = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: { persistSession: false, autoRefreshToken: false },
+  global: {
+    fetch: (input, init) => {
+      const opts = Object.assign({}, init || {});
+      const h = new Headers(opts.headers || {});
+      if (currentUser && currentUser.token) h.set("x-app-token", currentUser.token);
+      opts.headers = h;
+      return fetch(input, opts);
+    }
+  }
+}) : null;
 
 let products = [];
 let movements = [];
@@ -112,6 +124,8 @@ function handleLogout() {
   }
   localStorage.removeItem("inventory_user");
   currentUser = null;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  Object.keys(lastSig).forEach(k => delete lastSig[k]);
   document.getElementById("app-screen").classList.add("hidden");
   document.getElementById("login-screen").classList.remove("hidden");
 }
@@ -130,6 +144,7 @@ async function showAppScreen() {
 
   if (currentUser.role === 'admin' || currentUser.role === 'operator') {
     await fetchDistributors();
+    await fetchOrders();
   }
 
   if (currentUser.role === 'admin') {
@@ -148,6 +163,7 @@ function applyRolePermissions() {
 
   if (currentUser.role === "admin" || currentUser.role === "operator") {
     if (navDistributors) navDistributors.classList.remove("hidden");
+    const navOrders = document.getElementById("nav-orders"); if (navOrders) navOrders.classList.remove("hidden");
   } else {
     if (navDistributors) navDistributors.classList.add("hidden");
   }
@@ -220,40 +236,64 @@ async function saveNewPassword() {
   closeChangePasswordModal();
 }
 
-// REALTIME
+// ACTUALIZACIÓN AUTOMÁTICA (cada 10 s mientras la pestaña está abierta)
+let pollTimer = null;
+const lastSig = {};
+function unchanged(key, data) {
+  const s = JSON.stringify(data);
+  if (lastSig[key] === s) return true;
+  lastSig[key] = s;
+  return false;
+}
+async function pollOnce() {
+  if (!supabaseClient || !currentUser || document.hidden) return;
+  const { data, error } = await supabaseClient.rpc("app_whoami", { p_token: currentUser.token });
+  if (!error && !data) { handleRpcError({ message: "sesión expiró" }); return; }
+  if (error) return; // sin internet: se reintenta
+  await Promise.all([
+    fetchProducts(), fetchMovements(), fetchRequests(),
+    (currentUser.role === "admin" || currentUser.role === "operator") ? fetchDistributors() : null,
+    (currentUser.role === "admin" || currentUser.role === "operator") ? fetchOrders() : null
+  ]);
+}
 function subscribeRealtime() {
-  if (!supabaseClient) return;
-  supabaseClient
-    .channel("public:inventory")
-    .on("postgres_changes", { event: "*", schema: "public", table: "products" }, async () => {
-      await fetchProducts();
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "movements" }, async () => {
-      await fetchMovements();
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "distributors" }, async () => {
-      if (currentUser.role === 'admin' || currentUser.role === 'operator') {
-        await fetchDistributors();
-      }
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "requests" }, async () => {
-      await fetchRequests();
-    })
-    .subscribe();
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(pollOnce, 10000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollOnce(); });
 }
 
 // OBTENER DATOS
-async function fetchProducts() {
-  if (!supabaseClient) return;
-  // Supabase entrega máx. 1000 filas por consulta: se piden por páginas hasta traer todos los productos
-  let data = [], error = null;
+// Pinta filas en bloque (una sola inserción) en vez de reescribir la tabla fila por fila: evita que el móvil se cuelgue con muchos productos.
+function bufAppend(el, html) {
+  (el.__buf = el.__buf || []).push(html);
+  if (el.__sch) return;
+  el.__sch = true;
+  Promise.resolve().then(() => { el.insertAdjacentHTML('beforeend', el.__buf.join('')); el.__buf = []; el.__sch = false; });
+}
+// Trae TODAS las filas de una tabla (Supabase entrega máx. 1000 por consulta): se piden por páginas.
+async function fetchAllRows(table, orderCol, asc) {
+  let all = [];
   for (let from = 0; from < 100000; from += 1000) {
-    const r = await supabaseClient.from("products").select("*").order("id", { ascending: true }).range(from, from + 999);
-    if (r.error) { error = r.error; break; }
-    data = data.concat(r.data || []);
+    const r = await supabaseClient.from(table).select("*").order(orderCol, { ascending: asc }).range(from, from + 999);
+    if (r.error) return { data: null, error: r.error };
+    all = all.concat(r.data || []);
     if (!r.data || r.data.length < 1000) break;
   }
-  if (!error && data) {
+  return { data: all, error: null };
+}
+function showDataError(msg) {
+  let b = document.getElementById("data-error");
+  if (!msg) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement("div"); b.id = "data-error"; b.style.cssText = "position:fixed;left:8px;right:8px;bottom:8px;z-index:99;background:#7f1d1d;color:#fff;padding:10px 14px;border-radius:12px;font-size:13px"; document.body.appendChild(b); }
+  b.textContent = msg;
+}
+
+async function fetchProducts() {
+  if (!supabaseClient) return;
+  const { data, error } = await fetchAllRows("products", "id", true);
+  if (error) { showDataError("No se pudieron cargar los productos: " + (error.message || error)); console.error(error); return; }
+  showDataError("");
+  if (data && !unchanged("products", data)) {
     products = data.map(p => ({
       ...p,
       // Si el campo viene como PRODUCTOS o productos lo asigna a name automáticamente
@@ -266,8 +306,8 @@ async function fetchProducts() {
 
 async function fetchMovements() {
   if (!supabaseClient) return;
-  const { data, error } = await supabaseClient.from("movements").select("*").order("created_at", { ascending: false });
-  if (!error && data) {
+  const { data, error } = await fetchAllRows("movements", "created_at", false);
+  if (!error && data && !unchanged("movements", data)) {
     movements = data;
     renderMovements();
     renderChart();
@@ -325,7 +365,7 @@ function renderUsers() {
   systemUsers.forEach(u => {
     const isAdmin = u.role === 'admin';
 
-    tbody.innerHTML += `
+    bufAppend(tbody, `
       <tr class="hover:bg-slate-900 transition">
         <td class="p-4 font-bold text-white">@${u.username}</td>
         <td class="p-4">
@@ -345,7 +385,7 @@ function renderUsers() {
           ${!isAdmin ? `<button onclick="deleteUser(${u.id})" class="text-rose-400 hover:text-rose-300 text-xs font-semibold"><i class="fa-solid fa-trash mr-1"></i> Eliminar</button>` : '<span class="text-xs text-slate-600">Principal</span>'}
         </td>
       </tr>
-    `;
+    `);
   });
 }
 
@@ -399,7 +439,7 @@ async function deleteUser(userId) {
 async function fetchDistributors() {
   if (!supabaseClient) return;
   const { data, error } = await supabaseClient.from("distributors").select("*").order("id", { ascending: true });
-  if (!error && data) {
+  if (!error && data && !unchanged("distributors", data)) {
     distributors = data;
     renderDistributors();
   }
@@ -446,7 +486,7 @@ function renderDistributors(customList = null) {
 
     const cleanPhone = d.phone ? d.phone.replace(/[^0-9]/g, '') : '';
 
-    tbody.innerHTML += `
+    bufAppend(tbody, `
       <tr class="hover:bg-slate-900 transition border-b border-slate-800/50">
         <td class="p-4">
           <span class="px-2.5 py-1 rounded-full text-xs font-bold border ${catClass}">
@@ -473,7 +513,7 @@ function renderDistributors(customList = null) {
           ` : '<span class="text-xs text-slate-600">Solo lectura</span>'}
         </td>
       </tr>
-    `;
+    `);
   });
 }
 
@@ -762,7 +802,7 @@ function renderMovements(customList = null) {
 
   list.forEach(m => {
     const formattedDate = new Date(m.created_at).toLocaleString();
-    tbody.innerHTML += `
+    bufAppend(tbody, `
       <tr class="hover:bg-slate-900 transition border-b border-slate-800/50">
         <td class="p-4 text-xs text-slate-400">${formattedDate}</td>
         <td class="p-4">
@@ -778,7 +818,7 @@ function renderMovements(customList = null) {
           ${isAdmin ? `<button onclick="deleteMovement(${m.id})" class="text-rose-400 hover:text-rose-300 text-xs font-semibold"><i class="fa-solid fa-trash mr-1"></i> Borrar</button>` : '<span class="text-xs text-slate-600">-</span>'}
         </td>
       </tr>
-    `;
+    `);
   });
 }
 
@@ -792,7 +832,7 @@ async function fetchRequests() {
   }
 
   const { data, error } = await query;
-  if (!error && data) {
+  if (!error && data && !unchanged("requests", data)) {
     appRequests = data;
     renderRequests();
   }
@@ -892,7 +932,7 @@ function renderRequests(customList = null) {
     const isDone = req.status === 'Hecha';
     const dateStr = new Date(req.created_at).toLocaleDateString();
 
-    tbody.innerHTML += `
+    bufAppend(tbody, `
       <tr class="hover:bg-slate-900 transition border-b border-slate-800/50">
         <td class="p-4 text-xs text-slate-400">${dateStr}</td>
         <td class="p-4 font-bold text-white">@${req.username}</td>
@@ -913,7 +953,7 @@ function renderRequests(customList = null) {
           ` : '<span class="text-xs text-slate-600">-</span>'}
         </td>
       </tr>
-    `;
+    `);
   });
 }
 
@@ -933,7 +973,7 @@ function openLowStockModal() {
     const isAdmin = currentUser && currentUser.role === 'admin';
 
     lowStockItems.forEach(p => {
-      tbody.innerHTML += `
+      bufAppend(tbody, `
         <tr class="hover:bg-slate-900 transition border-b border-slate-800/50">
           <td class="p-3 font-mono text-indigo-400 font-semibold">${p.code || ''}</td>
           <td class="p-3 font-medium text-white">${p.name}</td>
@@ -943,7 +983,7 @@ function openLowStockModal() {
             ${isAdmin ? `<button onclick="closeLowStockModal(); openMovementModalWithProduct(${p.id});" class="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1 rounded-lg text-xs font-semibold">Reponer</button>` : '<span class="text-xs text-slate-600">-</span>'}
           </td>
         </tr>
-      `;
+    `);
     });
   }
 
@@ -991,6 +1031,7 @@ function switchTab(tabName) {
     inventory: ['Productos', 'Stock, precios y ediciones'],
     movements: ['Historial', 'Entradas y salidas registradas'],
     distributors: ['Contactos', 'Proveedores, envíos y contaduría'],
+    orders: ['Pedidos', 'Compras hechas en la tienda web'],
     requests: ['Peticiones', 'Solicitudes y sugerencias del equipo'],
     users: ['Usuarios', 'Accesos y permisos']
   };
@@ -1108,7 +1149,9 @@ function renderChart() {
 
 // RENDER TABLA PRODUCTOS (Resistente a errores)
 // RENDER TABLA PRODUCTOS
+let prodLimit = 150;
 function renderProducts(filteredList = null) {
+  window.__lastProdList = filteredList;
   const list = filteredList || products;
   const tbody = document.getElementById('inventory-table-body');
   if (!tbody) return;
@@ -1119,7 +1162,7 @@ function renderProducts(filteredList = null) {
     return;
   }
 
-  list.forEach(p => {
+  list.slice(0, prodLimit).forEach(p => {
     const stock = Number(p.stock) || 0;
     const minStock = Number(p.min_stock) || 5;
     const canMove = currentUser && (currentUser.role === 'admin' || currentUser.role === 'operator');
@@ -1128,7 +1171,7 @@ function renderProducts(filteredList = null) {
     const salePrice = Number(p.sale_price) || 0;
     const salePriceVat = salePrice * 1.19;
 
-    tbody.innerHTML += `
+    bufAppend(tbody, `
       <tr class="hover:bg-slate-900 transition border-b border-slate-800/50">
         <td class="p-4 font-mono text-indigo-400 font-semibold">${p.code || ''}</td>
         <!-- Nombre tomado directamente del campo name / PRODUCTOS de la BD -->
@@ -1147,11 +1190,13 @@ function renderProducts(filteredList = null) {
           ${!canMove && !isAdmin ? '<span class="text-xs text-slate-600">Solo lectura</span>' : ''}
         </td>
       </tr>
-    `;
+    `);
   });
+  if (list.length > prodLimit) bufAppend(tbody, `<tr><td colspan="7" class="p-4 text-center"><button onclick="prodLimit += 150; renderProducts(window.__lastProdList || null)" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Mostrar más (${Math.min(prodLimit, list.length)} de ${list.length})</button></td></tr>`);
 }
 
 function filterProducts() {
+  prodLimit = 150;
   const query = document.getElementById('search-input').value.toLowerCase();
   const filtered = products.filter(p => 
     (p.name && p.name.toLowerCase().includes(query)) || 
@@ -1422,4 +1467,66 @@ async function saveMovement() {
 
   closeMovementModal();
   document.getElementById('mov-comment').value = '';
+}
+
+// PEDIDOS DE LA TIENDA WEB
+let orders = [];
+const ORDER_LABEL = {
+  pendiente_pago: ["Esperando pago", "bg-slate-800 text-slate-300"],
+  pagado: ["Pagado ✔", "bg-emerald-500/15 text-emerald-300"],
+  por_whatsapp: ["Por WhatsApp", "bg-amber-500/15 text-amber-300"],
+  entregado: ["Entregado", "bg-indigo-500/15 text-indigo-300"],
+  rechazado: ["Pago rechazado", "bg-rose-500/15 text-rose-300"],
+  cancelado: ["Cancelado", "bg-slate-800 text-slate-500"]
+};
+const escOrd = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const copOrd = (n) => "$" + Math.round(Number(n) || 0).toLocaleString("es-CO");
+
+async function fetchOrders() {
+  if (!supabaseClient || !currentUser) return;
+  const { data, error } = await supabaseClient.rpc("app_list_orders", { p_token: currentUser.token });
+  if (error) { if (/sesi[oó]n expir/i.test(error.message || "")) handleRpcError(error, ""); return; }
+  if (!data || unchanged("orders", data)) return;
+  orders = data;
+  renderOrders();
+}
+
+function renderOrders() {
+  const body = document.getElementById("orders-table-body");
+  if (!body) return;
+  const filter = (document.getElementById("orders-filter") || {}).value || "atender";
+  const attention = orders.filter(o => o.status === "pagado" || o.status === "por_whatsapp").length;
+  const badge = document.getElementById("orders-badge");
+  if (badge) { badge.innerText = attention; badge.classList.toggle("hidden", attention === 0); }
+  const list = orders.filter(o => filter === "todos" ? true : (o.status === "pagado" || o.status === "por_whatsapp"));
+  if (!list.length) {
+    body.innerHTML = `<tr><td colspan="6" class="p-8 text-center text-slate-500">${filter === "todos" ? "Aún no hay pedidos." : "No hay pedidos por atender. 🎉"}</td></tr>`;
+    return;
+  }
+  body.innerHTML = list.map(o => {
+    const [label, cls] = ORDER_LABEL[o.status] || [o.status, "bg-slate-800 text-slate-300"];
+    const items = (o.items || []).map(i => `${escOrd(i.qty)} × ${escOrd(i.name)}`).join("<br>");
+    const where = o.delivery_type === "recoger" ? "Recoge en bodega" : [o.address, o.city, o.department].filter(Boolean).map(escOrd).join(", ");
+    const ph = String(o.customer_phone || "").replace(/\D/g, "");
+    const fecha = new Date(o.created_at).toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" });
+    const opts = Object.keys(ORDER_LABEL).map(s => `<option value="${s}" ${s === o.status ? "selected" : ""}>${ORDER_LABEL[s][0]}</option>`).join("");
+    return `<tr class="align-top">
+      <td class="p-4 whitespace-nowrap text-xs">${escOrd(fecha)}<div class="font-mono text-slate-400 mt-1">${escOrd(o.reference)}</div></td>
+      <td class="p-4"><div class="font-semibold text-white">${escOrd(o.customer_name)}</div>
+        <a class="text-indigo-400 text-xs" target="_blank" rel="noopener" href="https://wa.me/57${ph}">📱 ${escOrd(o.customer_phone)}</a>
+        <div class="text-xs text-slate-400 mt-1">${where}</div>${o.notes ? `<div class="text-xs text-slate-500 mt-1">“${escOrd(o.notes)}”</div>` : ""}
+        ${o.customer_doc ? `<div class="text-xs text-slate-500 mt-1">Factura: ${escOrd(o.customer_doc_type)} ${escOrd(o.customer_doc)}</div>` : ""}</td>
+      <td class="p-4 text-xs leading-relaxed">${items}</td>
+      <td class="p-4 whitespace-nowrap font-semibold text-white">${copOrd(o.total)}<div class="text-xs text-slate-500 font-normal">envío ${o.shipping > 0 ? copOrd(o.shipping) : "gratis"}</div></td>
+      <td class="p-4"><span class="text-xs font-semibold px-2 py-1 rounded-lg ${cls}">${label}</span><div class="text-xs text-slate-500 mt-1">${o.payment_method === "wompi" ? "Wompi" : "WhatsApp"}</div></td>
+      <td class="p-4"><select onchange="changeOrderStatus(${Number(o.id)}, this.value)" class="bg-slate-900 border border-slate-800 text-white text-xs rounded-lg px-2 py-2">${opts}</select></td>
+    </tr>`;
+  }).join("");
+}
+
+async function changeOrderStatus(id, status) {
+  const { error } = await supabaseClient.rpc("app_set_order_status", { p_token: currentUser.token, p_id: id, p_status: status });
+  if (error) { handleRpcError(error, "⚠️ "); }
+  delete lastSig.orders;
+  await fetchOrders();
 }
