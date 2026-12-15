@@ -115,6 +115,11 @@
             <i class="fa-solid fa-address-book w-5"></i> Contactos
           </button>
 
+          <button onclick="switchTab('orders')" id="nav-orders" class="w-full flex items-center justify-between px-4 py-3 text-slate-300 hover:bg-slate-800 rounded-xl transition font-medium hidden">
+            <span class="flex items-center gap-3"><i class="fa-solid fa-bag-shopping w-5"></i> Pedidos</span>
+            <span id="orders-badge" class="hidden text-xs font-bold bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-md">0</span>
+          </button>
+
           <button onclick="switchTab('requests')" id="nav-requests" class="w-full flex items-center gap-3 px-4 py-3 text-slate-300 hover:bg-slate-800 rounded-xl transition font-medium">
             <i class="fa-solid fa-comment-dots w-5"></i> Peticiones
           </button>
@@ -270,6 +275,7 @@
               <tr>
                 <th class="p-4">Código</th>
                 <th class="p-4">Producto</th>
+                <th class="p-4">Catálogo</th>
                 <th class="p-4">Stock Actual</th>
                 <th class="p-4">Precio Compra Un.</th>
                 <th class="p-4">Precio Venta Un.</th>
@@ -370,6 +376,25 @@
       </div>
 
       <!-- Tab 4: Peticiones -->
+      <!-- Pedidos de la tienda web -->
+      <div id="tab-orders" class="tab-content hidden space-y-6">
+        <div class="bg-slate-950 rounded-2xl border border-slate-800 overflow-x-auto">
+          <div class="p-4 bg-slate-900/50 border-b border-slate-800 flex flex-col md:flex-row justify-between items-center gap-4">
+            <h4 class="font-bold text-white text-sm">Pedidos de la tienda web</h4>
+            <select id="orders-filter" onchange="renderOrders()" class="bg-slate-900 border border-slate-800 text-white text-xs rounded-xl px-3 py-2">
+              <option value="atender">Por atender (pagados y por WhatsApp)</option>
+              <option value="todos">Todos</option>
+            </select>
+          </div>
+          <table class="w-full text-left text-slate-300 min-w-[820px]">
+            <thead class="bg-slate-900 border-b border-slate-800 text-xs text-slate-400 uppercase font-semibold">
+              <tr><th class="p-4">Fecha</th><th class="p-4">Cliente y entrega</th><th class="p-4">Productos</th><th class="p-4">Total</th><th class="p-4">Estado</th><th class="p-4">Cambiar estado</th></tr>
+            </thead>
+            <tbody id="orders-table-body" class="divide-y divide-slate-800 text-sm"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div id="tab-requests" class="tab-content hidden space-y-6">
         <div class="bg-slate-950 p-6 rounded-2xl border border-slate-800 space-y-4">
           <h3 class="text-lg font-bold text-white">Enviar Petición o Sugerencia</h3>

@@ -263,6 +263,22 @@ function subscribeRealtime() {
 }
 
 // OBTENER DATOS
+// Catálogo de origen de cada producto (columna "source" de Supabase; si no existe, se deduce del prefijo del código).
+const CATALOGOS = { "LM-": "Lista Mayorista", "AG-": "AGROFER", "MT-": "MAITEC", "RC-": "Rayos de café" };
+const CAT_PROPIOS = ["Lista Mayorista","AGROFER","MAITEC","Rayos de café","Fabriempaques"];
+const catLabel = (n) => n === "Sin catálogo" ? n : (CAT_PROPIOS.includes(n) ? "Catálogo " + n : "Catálogo de " + n);
+function catalogOf(p) {
+  if (p && p.source) return p.source;
+  const code = String((p && p.code) || "").toUpperCase();
+  for (const k in CATALOGOS) if (code.startsWith(k)) return CATALOGOS[k];
+  return "Sin catálogo";
+}
+function catalogBadge(name) {
+  const colors = { "Lista Mayorista": "bg-sky-500/15 text-sky-300 border-sky-500/30", "AGROFER": "bg-emerald-500/15 text-emerald-300 border-emerald-500/30", "MAITEC": "bg-amber-500/15 text-amber-300 border-amber-500/30", "Rayos de café": "bg-rose-500/15 text-rose-300 border-rose-500/30", "Fabriempaques": "bg-violet-500/15 text-violet-300 border-violet-500/30" };
+  const c = colors[name] || "bg-slate-500/15 text-slate-300 border-slate-500/30";
+  return `<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold border whitespace-nowrap ${c}">${catLabel(name)}</span>`;
+}
+
 // Pinta filas en bloque (una sola inserción) en vez de reescribir la tabla fila por fila: evita que el móvil se cuelgue con muchos productos.
 function bufAppend(el, html) {
   (el.__buf = el.__buf || []).push(html);
@@ -618,7 +634,8 @@ function filterUnitsProducts(showAll = false) {
 
   const filtered = query ? products.filter(p => 
     (p.name && p.name.toLowerCase().includes(query)) || 
-    (p.code && p.code.toLowerCase().includes(query))
+    (p.code && p.code.toLowerCase().includes(query)) ||
+    catLabel(catalogOf(p)).toLowerCase().includes(query)
   ) : products;
 
   filtered.forEach(p => {
@@ -1158,7 +1175,7 @@ function renderProducts(filteredList = null) {
   tbody.innerHTML = '';
 
   if (list.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="p-4 text-center text-slate-500">No se encontraron productos.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="p-4 text-center text-slate-500">No se encontraron productos.</td></tr>`;
     return;
   }
 
@@ -1176,6 +1193,7 @@ function renderProducts(filteredList = null) {
         <td class="p-4 font-mono text-indigo-400 font-semibold">${p.code || ''}</td>
         <!-- Nombre tomado directamente del campo name / PRODUCTOS de la BD -->
         <td class="p-4 font-medium text-white">${p.name || ''}</td>
+        <td class="p-4">${catalogBadge(catalogOf(p))}</td>
         <td class="p-4">
           <span class="px-2.5 py-1 rounded-full text-xs font-bold ${stock <= minStock ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30' : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'}">
             ${stock} unidades
@@ -1192,7 +1210,7 @@ function renderProducts(filteredList = null) {
       </tr>
     `);
   });
-  if (list.length > prodLimit) bufAppend(tbody, `<tr><td colspan="7" class="p-4 text-center"><button onclick="prodLimit += 150; renderProducts(window.__lastProdList || null)" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Mostrar más (${Math.min(prodLimit, list.length)} de ${list.length})</button></td></tr>`);
+  if (list.length > prodLimit) bufAppend(tbody, `<tr><td colspan="8" class="p-4 text-center"><button onclick="prodLimit += 150; renderProducts(window.__lastProdList || null)" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Mostrar más (${Math.min(prodLimit, list.length)} de ${list.length})</button></td></tr>`);
 }
 
 function filterProducts() {
